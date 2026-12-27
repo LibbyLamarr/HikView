@@ -143,6 +143,9 @@ Choose a viewing arrangement that best suits your monitoring needs.
 | **4×4 Grid** | Sixteen simultaneous camera feeds |
 | **1+3 Focus View** | One large primary camera with three smaller feeds |
 | **1+5 Focus View** | One large primary camera with five smaller feeds |
+| **Custom Layout** | Up to 16 views of any size on a grid of up to 36×36 |
+
+To build a custom layout, click the layout icon next to the **Layout** dropdown and choose **New Layout...**. Drag across cells to create or merge views, right-click a view to remove it, and pick the camera for each view. Each custom layout keeps its own camera arrangement.
 
 **Additional layout controls:**
 
@@ -152,6 +155,15 @@ Choose a viewing arrangement that best suits your monitoring needs.
 - Right-click a tile to assign a different camera.
 - Set unused tiles to an empty black view.
 - Switch between windowed and borderless fullscreen modes.
+
+### 📺 TV Mode
+
+For a screen that runs unattended, enable **TV mode** and **Start HikView when I sign in to Windows** under Settings → Streaming & Display.
+
+- Starts in full screen, connects by itself, keeps the display on and hides the mouse.
+- Returns to the camera grid two minutes after the last mouse or keyboard input.
+- Reconnects lost cameras and marks a picture that is no longer live.
+- Restarts itself after a crash or freeze, and once per night at 04:30.
 
 ### ⚡ Intelligent HD / SD Stream Switching
 

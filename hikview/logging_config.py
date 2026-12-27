@@ -66,6 +66,10 @@ def _exception_hook(exc_type, exc_value, exc_traceback):
     tb_text = "".join(tb_lines)
     logger.critical(f"Unhandled Exception:\n{tb_text}")
 
+    # In TV mode nobody is there to close a message box, and an open one would stay on screen for days
+    if "--tv-child" in sys.argv:
+        return
+
     # Show an error notification if the Qt application is active
     app = QApplication.instance()
     if app and not issubclass(exc_type, KeyboardInterrupt):
@@ -130,3 +134,31 @@ def setup_logging():
     sys.excepthook = _exception_hook
 
     logging.info("HikView application logger initialized. Log file: %s", log_file)
+
+
+def process_memory_mb() -> float:
+    """Private memory of this process in MB, or 0 if unknown."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            class Counters(ctypes.Structure):
+                _fields_ = [("cb", wintypes.DWORD), ("faults", wintypes.DWORD)] + [
+                    (name, ctypes.c_size_t)
+                    for name in ("peak_ws", "ws", "peak_paged", "paged", "peak_nonpaged", "nonpaged",
+                                 "pagefile", "peak_pagefile", "private")
+                ]
+
+            counters = Counters(cb=ctypes.sizeof(Counters))
+            kernel32 = ctypes.WinDLL("kernel32")
+            kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+            query = kernel32.K32GetProcessMemoryInfo
+            query.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
+            if query(kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+                return counters.private / 2**20
+            return 0.0
+        with open("/proc/self/statm", encoding="ascii") as f:
+            return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 2**20
+    except Exception:
+        return 0.0

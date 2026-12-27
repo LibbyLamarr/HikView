@@ -7,7 +7,7 @@ Add/Remove up to 16 cameras), and dynamic layout options.
 
 from copy import deepcopy
 import os
-from typing import Dict, List, Optional
+from typing import Optional, Tuple
 from urllib.parse import urlparse
 import cv2
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer
@@ -34,6 +34,7 @@ from PyQt6.QtWidgets import (
 )
 
 from .config import AppConfig, CameraChannelConfig, DEVICE_PRESETS, format_rtsp_url_by_style
+from .tv_mode import set_autostart
 from .isapi import test_tcp_port, query_isapi_device_info, DeviceInfoResult
 
 
@@ -100,9 +101,11 @@ class CameraStreamTesterThread(QThread):
         main_rtsp_url: str,
         sub_rtsp_url: str,
         transport: str = "tcp",
+        isapi_credentials: Optional[Tuple[str, str]] = None,
         parent=None,
     ):
         super().__init__(parent)
+        self.isapi_credentials = isapi_credentials
         self.host = host.strip()
         self.port = int(port) if port > 0 else 554
         self.main_rtsp_url = main_rtsp_url.strip()
@@ -133,6 +136,18 @@ class CameraStreamTesterThread(QThread):
         if not tcp_ok:
             self.finished_test.emit(False, "\n".join(lines))
             return
+
+        if self.isapi_credentials:
+            info = query_isapi_device_info(target_host, 80, *self.isapi_credentials)
+            if info.success and info.channels_discovered:
+                found = ", ".join(f"CH{k}: {v}" for k, v in sorted(info.channels_discovered.items()))
+                lines.append(f"• Channels on this NVR: {found}")
+            elif not info.success:
+                lines.append(f"• Device Info: {info.message}")
+                if "401" in info.message:
+                    # Do not retry over RTSP with rejected credentials: recorders lock accounts after a few failures
+                    self.finished_test.emit(False, "\n".join(lines))
+                    return
 
         if not self.main_rtsp_url:
             self.finished_test.emit(False, "\n".join(lines + ["• No RTSP URL generated."]))
@@ -373,6 +388,8 @@ class CameraSourcePanel(QWidget):
         if not self.primary_config:
             return
         tmp = self._build_temp_config()
+        if tmp.custom_password:
+            tmp.custom_password = "••••••"  # never show the real password in the preview
         main_u = tmp.build_rtsp_url(
             nvr_host=self.primary_config.nvr_host or "<nvr-ip>",
             nvr_rtsp_port=self.primary_config.nvr_rtsp_port,
@@ -429,6 +446,12 @@ class CameraSourcePanel(QWidget):
             main_rtsp_url=real_main_url,
             sub_rtsp_url=real_sub_url,
             transport=self.primary_config.rtsp_transport,
+            # For a Hikvision-type secondary NVR, also list which channels have cameras
+            isapi_credentials=(
+                (tmp.custom_username or self.primary_config.nvr_username,
+                 tmp.custom_password or self.primary_config.nvr_password)
+                if tmp.source_type == "secondary_nvr" and tmp.custom_brand in ("isapi", "legacy") else None
+            ),
             parent=self,
         )
         self._stream_tester.finished_test.connect(self._on_camera_stream_test_finished)
@@ -460,6 +483,38 @@ class SettingsDialog(QDialog):
         self._load_from_config()
         self._update_url_preview()
 
+    def setVisible(self, visible: bool):
+        # Choose size and position before showing. Qt's own placement can centre the dialog using an
+        # outdated height, which leaves the title bar and tabs above the top of the screen.
+        if visible and not self.isVisible():
+            self.ensurePolished()
+            self.resize(self.sizeHint().expandedTo(self.minimumSize()))
+            if self.parentWidget() is not None:
+                center = self.parentWidget().frameGeometry().center()
+                self.move(center.x() - self.width() // 2, center.y() - self.height() // 2)
+            self._keep_on_screen()
+            for delay_ms in (0, 150, 500):
+                QTimer.singleShot(delay_ms, self._keep_on_screen)
+        super().setVisible(visible)
+
+    def _keep_on_screen(self):
+        """Shrink and move the dialog so that its whole frame, title bar included, is on the screen."""
+        parent = self.parentWidget()
+        screen = (parent.screen() if parent is not None else None) or self.screen()
+        if screen is None:
+            return
+        area = screen.availableGeometry()
+        frame = self.frameGeometry()
+        title_height = max(32, frame.height() - self.height())
+        max_height = area.height() - title_height
+        if self.height() > max_height:
+            self.resize(self.width(), max(self.minimumHeight(), max_height))
+            frame = self.frameGeometry()
+        x = max(area.left(), min(frame.x(), area.right() - frame.width() + 1))
+        y = max(area.top(), min(frame.y(), area.bottom() - self.height() - title_height + 1))
+        if (x, y) != (frame.x(), frame.y()):
+            self.move(x, y)
+
     def _apply_dialog_theme(self):
         self.setStyleSheet(
             """
@@ -468,6 +523,9 @@ class SettingsDialog(QDialog):
                 color: #e4e8f0;
                 font-family: "Segoe UI", sans-serif;
                 font-size: 13px;
+            }
+            QLabel {
+                color: #d5dce8;
             }
             QTabWidget::pane {
                 border: 1px solid #283040;
@@ -807,6 +865,17 @@ class SettingsDialog(QDialog):
         self.chk_auto_connect = QCheckBox("Automatically connect to NVR/Cameras on application startup")
         u_form.addRow("", self.chk_auto_connect)
 
+        self.chk_tv_mode = QCheckBox("TV mode: full screen, connect automatically, recover and restart without help")
+        self.chk_tv_mode.setToolTip(
+            "For a screen that runs unattended. Starts in full screen, keeps the display on, hides the mouse,\n"
+            "returns to the grid after 2 minutes, and restarts itself after a crash and once per night (04:30).\n"
+            "Takes effect the next time HikView starts. Press Esc to leave full screen."
+        )
+        u_form.addRow("", self.chk_tv_mode)
+
+        self.chk_autostart = QCheckBox("Start HikView when I sign in to Windows")
+        u_form.addRow("", self.chk_autostart)
+
         self.chk_always_on_top = QCheckBox("Keep application window always on top (Always on Top)")
         u_form.addRow("", self.chk_always_on_top)
 
@@ -1125,6 +1194,8 @@ class SettingsDialog(QDialog):
         self.spin_reconnect.setValue(self.config.reconnect_interval_sec)
 
         self.chk_auto_connect.setChecked(self.config.auto_connect_on_startup)
+        self.chk_tv_mode.setChecked(self.config.tv_mode)
+        self.chk_autostart.setChecked(self.config.autostart_with_windows)
         self.chk_always_on_top.setChecked(self.config.always_on_top)
         self.chk_aspect_ratio.setChecked(self.config.maintain_aspect_ratio)
         self.chk_show_osd.setChecked(self.config.show_osd_overlay)
@@ -1205,6 +1276,12 @@ class SettingsDialog(QDialog):
                 existing_by_id = {ch.channel_id: ch for ch in self.config.channels}
 
                 for ch_id in range(1, min(16, max_disc_ch) + 1):
+                    if ch_id not in dev_res.channels_discovered:
+                        # The recorder has no camera on this channel: do not add it, and switch off an existing row
+                        ghost = existing_by_id.get(ch_id)
+                        if ghost is not None and ghost.source_type == "primary_nvr":
+                            ghost.enabled = False
+                        continue
                     disc_name = dev_res.channels_discovered.get(ch_id, f"Camera {ch_id:02d}")
                     is_on = dev_res.channels_online.get(ch_id, True) if dev_res.channels_online else True
                     if ch_id in existing_by_id:
@@ -1258,6 +1335,13 @@ class SettingsDialog(QDialog):
         self.config.reconnect_interval_sec = self.spin_reconnect.value()
         self.config.default_layout = self.combo_default_layout.currentData() or 4
         self.config.auto_connect_on_startup = self.chk_auto_connect.isChecked()
+        self.config.tv_mode = self.chk_tv_mode.isChecked()
+        if self.chk_autostart.isChecked() != self.config.autostart_with_windows:
+            try:
+                set_autostart(self.chk_autostart.isChecked())
+                self.config.autostart_with_windows = self.chk_autostart.isChecked()
+            except OSError as e:
+                QMessageBox.warning(self, "Autostart", f"Windows did not accept the autostart setting: {e}")
         self.config.always_on_top = self.chk_always_on_top.isChecked()
         self.config.maintain_aspect_ratio = self.chk_aspect_ratio.isChecked()
         self.config.show_osd_overlay = self.chk_show_osd.isChecked()

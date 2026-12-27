@@ -119,6 +119,26 @@ def _query_dahua_device_info(
     )
 
 
+def _describe_auth_failure(body: str) -> str:
+    """Explain an ISAPI 401 reply. Recorders report account lockout and remaining attempts in the XML body."""
+    info: Dict[str, str] = {}
+    try:
+        for elem in ET.fromstring(body).iter():
+            info[elem.tag.split("}")[-1].lower()] = (elem.text or "").strip()
+    except ET.ParseError:
+        pass
+    if info.get("lockstatus", "").lower() in ("lock", "locked"):
+        msg = "ACCOUNT LOCKED by the device after too many failed logins (HTTP 401)."
+        if info.get("unlocktime", "").isdigit():
+            msg += f" Unlocks in about {max(1, round(int(info['unlocktime']) / 60))} min."
+        return msg + " Do not retry until then, or restart the device."
+    msg = "Authentication failed (HTTP 401 Unauthorized). Check username/password."
+    left = info.get("retrylogintime") or info.get("retrytimes") or ""
+    if left.isdigit():
+        msg += f" Attempts left before lockout: {left}."
+    return msg
+
+
 def query_isapi_device_info(
     host: str,
     http_port: int,
@@ -159,7 +179,11 @@ def query_isapi_device_info(
                 used_auth = auth
                 break
             elif r.status_code == 401:
-                last_err = "Authentication failed (HTTP 401 Unauthorized). Check username/password."
+                last_err = _describe_auth_failure(r.text)
+                # The device already rejected these credentials over Digest; repeating them over Basic
+                # would only use up another attempt before lockout
+                if "digest" in r.headers.get("WWW-Authenticate", "").lower():
+                    break
             elif r.status_code == 403:
                 last_err = "Access forbidden (HTTP 403). User may lack permission."
             else:

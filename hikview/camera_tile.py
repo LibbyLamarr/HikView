@@ -4,6 +4,7 @@ snapshot icon button, interactive digital zoom (magnifying glass + crosshair dra
 camera assignment per view slot, context menu actions, and double-click maximize/restore.
 """
 
+import time
 from typing import List, Optional, Tuple
 from PyQt6.QtCore import Qt, pyqtSignal, QRect, QRectF, QPoint, QTimer, QMimeData
 from PyQt6.QtGui import (
@@ -120,6 +121,7 @@ class CameraTileWidget(QWidget):
         self.stream_type = "main"
 
         self._current_image: Optional[QImage] = None
+        self._last_image_time: float = 0.0
         self._selector_badge_rect = QRect()
         self._zoom_btn_rect = QRect()
         self._snap_btn_rect = QRect()
@@ -196,6 +198,8 @@ class CameraTileWidget(QWidget):
     def set_assigned_camera(self, channel_id: int, camera_name: str = ""):
         if self.channel_id != channel_id:
             self.reset_zoom()
+            # Never keep showing the previous camera's picture under the new camera's name
+            self.clear_frame()
         self.channel_id = channel_id
         if channel_id <= 0:
             self.camera_name = ""
@@ -208,6 +212,7 @@ class CameraTileWidget(QWidget):
 
     def set_frame(self, image: QImage):
         self._current_image = image
+        self._last_image_time = time.monotonic()
         self.update()
 
     def clear_frame(self):
@@ -509,7 +514,7 @@ class CameraTileWidget(QWidget):
 
     def _populate_layout_actions(self, target_menu: QMenu):
         for label, mode in self.available_layouts:
-            act = QAction(label, self)
+            act = QAction(label.replace("&", "&&"), self)
             act.setCheckable(True)
             act.setChecked(self.current_layout_mode == mode)
             act.triggered.connect(lambda _chk=False, m=mode: self.layout_mode_requested.emit(m))
@@ -597,17 +602,36 @@ class CameraTileWidget(QWidget):
             else:
                 # Worker thread already pre-scales via SIMD cv2.resize(INTER_LINEAR);
                 # only enable SmoothPixmapTransform if window is mid-resize
-                needs_scale = self._current_image.size() != target_rect.size()
+                ratio = self.devicePixelRatioF()
+                needs_scale = (
+                    abs(self._current_image.width() - target_rect.width() * ratio) > 2
+                    or abs(self._current_image.height() - target_rect.height() * ratio) > 2
+                )
                 if needs_scale:
                     painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
                     painter.drawImage(target_rect, self._current_image)
                     painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
-                else:
+                elif ratio == 1 and self._current_image.size() == target_rect.size():
                     painter.drawImage(target_rect.topLeft(), self._current_image)
+                else:
+                    painter.drawImage(target_rect, self._current_image)
         else:
             painter.fillRect(rect, self._COLOR_BLACK)
             if self.channel_id > 0:
                 self._draw_placeholder(painter, rect)
+
+        # A lost stream keeps its last picture, so say clearly that it is not live
+        if self._current_image is not None and self.channel_id > 0 and (
+            self.state == "error"
+            or (self.state != "connected" and time.monotonic() - self._last_image_time > 8)
+        ):
+            text = f"NOT LIVE - {self.camera_name}"
+            painter.setFont(QFont("Segoe UI", 11, QFont.Weight.Bold))
+            width = painter.fontMetrics().horizontalAdvance(text) + 24
+            box = QRect((rect.width() - width) // 2, rect.height() // 2 - 16, width, 32)
+            painter.fillRect(box, QColor(180, 30, 30, 220))
+            painter.setPen(QColor("#ffffff"))
+            painter.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
 
         # Draw rubber-band selection rectangle while dragging digital zoom region
         if self._zoom_dragging:
