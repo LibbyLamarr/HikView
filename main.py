@@ -4,43 +4,24 @@ HiLook by Hikvision NVR-104H-D/4P and Hikvision IP Cameras.
 """
 
 import sys
-import os
-import ctypes
-from PyQt6.QtWidgets import QApplication
-from PyQt6.QtGui import QIcon
 
-from hikview.logging_config import setup_logging
-from hikview.config import AppConfig
-from hikview.main_window import MainWindow, create_app_icon
+from hikview import tv_mode
 
 
 def main():
-    # Initialize application logging, stream redirection, and unhandled exception safety hooks
-    setup_logging()
+    is_tv_child = tv_mode.CHILD_FLAG in sys.argv
+    if not is_tv_child and tv_mode.is_enabled():
+        # Only one supervisor: a second start (for example shortcut plus autostart) does nothing.
+        # The application itself is loaded only in the child process
+        lock = tv_mode.acquire_single_instance()
+        if lock is not None:
+            tv_mode.log_to_file()
+            tv_mode.supervise()
+        return
 
-    # Ensure crisp high-DPI scaling and Windows taskbar icon grouping
-    try:
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("hikview.nvr.viewer.1.0.3")
-    except Exception:
-        pass
+    from hikview.app import run
 
-    app = QApplication(sys.argv)
-    app.setApplicationName("HikView")
-    app.setOrganizationName("HikView")
-
-    # Set application-level window icon so taskbar, alt-tab, and pinned shortcuts display it properly
-    icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app_icon.ico")
-    if os.path.exists(icon_path):
-        app_icon = QIcon(icon_path)
-    else:
-        app_icon = create_app_icon()
-    app.setWindowIcon(app_icon)
-
-    config = AppConfig.load()
-    window = MainWindow(config)
-    window.show()
-
-    sys.exit(app.exec())
+    run(is_tv_child)
 
 
 if __name__ == "__main__":

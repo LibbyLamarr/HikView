@@ -14,6 +14,10 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import quote
 
+from .custom_layout import CustomLayout
+from .paths import get_config_dir
+from .secrets_store import PREFIX, protect, unprotect
+
 
 # Supported Device Brand / RTSP URL format presets
 DEVICE_PRESETS: List[Tuple[str, str]] = [
@@ -93,17 +97,6 @@ def format_rtsp_url_by_style(
         stream_idx = 1 if is_main else 2
         hik_channel = ch * 100 + stream_idx
         return f"rtsp://{auth_part}{clean_host}:{port}/Streaming/Channels/{hik_channel}"
-
-
-def get_config_dir() -> Path:
-    """Return the user configuration directory for HikView."""
-    appdata = os.environ.get("APPDATA")
-    if appdata:
-        base = Path(appdata) / "HikView"
-    else:
-        base = Path.home() / ".hikview"
-    base.mkdir(parents=True, exist_ok=True)
-    return base
 
 
 def get_snapshots_dir() -> Path:
@@ -209,10 +202,12 @@ class AppConfig:
     nvr_password: str = ""
     rtsp_transport: str = "tcp"  # "tcp" (recommended for reliability) or "udp"
     url_style: str = "isapi"     # "isapi", "legacy", "dahua", "reolink", "unv", "tp_link", "custom"
-    default_layout: int = 4      # 1 (1x1), 4 (2x2), 13 (1+3), 6 (1+5), 9 (3x3), 16 (4x4)
+    default_layout: int = 4      # 1 (1x1), 4 (2x2), 13 (1+3), 6 (1+5), 9 (3x3), 16 (4x4), 1000+id (custom)
     active_single_channel: int = 1
     auto_connect_on_startup: bool = False
     always_on_top: bool = False
+    tv_mode: bool = False                 # Unattended full screen viewing: see tv_mode.py
+    autostart_with_windows: bool = False
     auto_substream_in_multi: bool = True  # Use sub-stream in multi-view and main-stream in single/primary view
     maintain_aspect_ratio: bool = True
     show_osd_overlay: bool = True
@@ -223,6 +218,8 @@ class AppConfig:
     slot_assignments: List[int] = field(default_factory=list)
     # Independent slot assignments (0..15) for Focus layouts (1+3, 1+5) where Slot 0 = Large Primary View
     focus_slot_assignments: List[int] = field(default_factory=list)
+    # User-defined layouts; each one keeps its own camera assignments
+    custom_layouts: List[CustomLayout] = field(default_factory=list)
 
     def __post_init__(self):
         if not self.channels:
@@ -243,6 +240,16 @@ class AppConfig:
                 else:
                     parsed.append(ch)
             self.channels = parsed
+
+        # Drop unusable or duplicate custom layouts instead of failing the whole configuration
+        layouts: Dict[int, CustomLayout] = {}
+        for item in self.custom_layouts if isinstance(self.custom_layouts, list) else []:
+            layout = item if isinstance(item, CustomLayout) else CustomLayout.from_dict(item)
+            if layout is None:
+                logging.warning("Ignoring invalid custom layout in configuration: %r", item)
+            else:
+                layouts.setdefault(layout.layout_id, layout)
+        self.custom_layouts = list(layouts.values())
 
         # Ensure slot_assignments and focus_slot_assignments always have 16 slots (0..15)
         enabled_ids = [ch.channel_id for ch in self.channels if ch.enabled]
@@ -273,6 +280,9 @@ class AppConfig:
                 existing_f.append(0)
             self.focus_slot_assignments = existing_f[:16]
 
+    def get_custom_layout(self, code: int) -> Optional[CustomLayout]:
+        return next((cl for cl in self.custom_layouts if cl.code == code), None)
+
     def get_available_layouts(self) -> List[Tuple[str, int]]:
         """
         Return the list of (label, layout_code) choices dynamically tailored strictly to the number
@@ -281,6 +291,7 @@ class AppConfig:
         - If 5 to 6 cameras are active (enabled): adds Focus (1+5).
         - If 7 to 9 cameras are active (enabled): adds Focus (1+5) and Grid (3×3).
         - If 10+ cameras are active (enabled): adds Focus (1+5), Grid (3×3), and Grid (4×4).
+        - User-defined custom layouts are always listed last.
         """
         active_count = sum(1 for ch in self.channels if ch.enabled)
 
@@ -295,6 +306,7 @@ class AppConfig:
             layouts.append(("Grid (3×3)", 9))
         if active_count > 9:
             layouts.append(("Grid (4×4)", 16))
+        layouts.extend((cl.name, cl.code) for cl in self.custom_layouts)
         return layouts
 
     def save(self, path: Optional[Path] = None) -> None:
@@ -311,6 +323,9 @@ class AppConfig:
         temp_file = target.with_name(f"{target.stem}.tmp.{os.getpid()}")
 
         data = asdict(self)
+        data["nvr_password"] = protect(self.nvr_password)
+        for ch in data["channels"]:
+            ch["custom_password"] = protect(ch["custom_password"])
         try:
             with open(temp_file, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
@@ -329,6 +344,18 @@ class AppConfig:
 
             # Atomic replace (NTFS MoveFileExW with MOVEFILE_REPLACE_EXISTING)
             os.replace(temp_file, target)
+
+            # Do not leave an old backup with readable passwords next to the encrypted file
+            if data["nvr_password"].startswith(PREFIX) and backup.exists():
+                with open(backup, encoding="utf-8", errors="replace") as f:
+                    old = json.load(f)
+                stored = [old.get("nvr_password", "")] + [
+                    c.get("custom_password", "") for c in old.get("channels", [])
+                ]
+                if any(p and not p.startswith(PREFIX) for p in stored):
+                    shutil.copy2(target, backup)
+        except json.JSONDecodeError:
+            shutil.copy2(target, backup)
         except Exception as e:
             logging.error("Failed to safely save configuration to %s: %s", target, e)
             if temp_file.exists():
@@ -360,6 +387,10 @@ class AppConfig:
                     return None
                 valid_keys = cls.__dataclass_fields__.keys()
                 filtered = {k: v for k, v in data.items() if k in valid_keys}
+                filtered["nvr_password"] = unprotect(filtered.get("nvr_password", ""))
+                for ch in filtered.get("channels") or []:
+                    if isinstance(ch, dict) and "custom_password" in ch:
+                        ch["custom_password"] = unprotect(ch["custom_password"])
                 return cls(**filtered)
             except Exception as parse_err:
                 logging.error("Error reading configuration from %s: %s", file_path, parse_err)

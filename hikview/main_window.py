@@ -9,7 +9,9 @@ per-tile Snapshot & Digital Zoom icons, vector toolbar icons, and pure black emp
 import ctypes
 import logging
 import math
+import os
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
@@ -27,6 +29,7 @@ from PyQt6.QtGui import (
     QPen,
 )
 from PyQt6.QtWidgets import (
+    QApplication,
     QMainWindow,
     QWidget,
     QVBoxLayout,
@@ -36,14 +39,18 @@ from PyQt6.QtWidgets import (
     QLabel,
     QComboBox,
     QFrame,
+    QMenu,
     QStatusBar,
     QMessageBox,
 )
 
 from .config import AppConfig, CameraChannelConfig
 from .camera_tile import CameraTileWidget
+from .custom_layout import MAX_GRID, CustomLayout, LayoutEditorDialog
+from .logging_config import process_memory_mb
 from .stream_worker import RTSPStreamWorker
 from .settings_dialog import SettingsDialog
+from .tv_mode import HEARTBEAT_SECONDS, RESTART_EXIT_CODE, beat, keep_display_on
 
 
 def create_app_icon() -> QIcon:
@@ -135,6 +142,20 @@ def create_settings_icon(color_hex: str = "#dce2ee") -> QIcon:
     return QIcon(pix)
 
 
+def create_layout_icon(color_hex: str = "#dce2ee") -> QIcon:
+    """Draw a mixed-size grid vector icon for Custom Layouts."""
+    pix = QPixmap(24, 24)
+    pix.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pix)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(QPen(QColor(color_hex), 1.8))
+    painter.drawRoundedRect(QRectF(3, 4, 18, 16), 2, 2)
+    painter.drawLine(QPointF(14, 4), QPointF(14, 20))
+    painter.drawLine(QPointF(14, 12), QPointF(21, 12))
+    painter.end()
+    return QIcon(pix)
+
+
 def create_power_icon(color_hex: str = "#ffffff") -> QIcon:
     """Draw a standard IEC power symbol (open top circle + vertical top bar)."""
     pix = QPixmap(24, 24)
@@ -161,8 +182,9 @@ def create_power_icon(color_hex: str = "#ffffff") -> QIcon:
 class MainWindow(QMainWindow):
     """Primary surveillance viewer window supporting flexible camera-to-slot assignment and dynamic layouts."""
 
-    def __init__(self, config: AppConfig):
+    def __init__(self, config: AppConfig, tv_child: bool = False):
         super().__init__()
+        self._tv_child = tv_child
         self.config = config
         self.setWindowTitle(f"HikView — {self.config.device_model} Live Viewer")
         self.setWindowIcon(create_app_icon())
@@ -193,8 +215,25 @@ class MainWindow(QMainWindow):
         self.set_layout_mode(self.current_layout_mode, self.selected_slot)
         self._apply_always_on_top()
 
+        # Log CPU and memory use while streaming (first after 45 s, then every 5 minutes)
+        self._usage_mark = (time.monotonic(), time.process_time())
+        self._usage_timer = QTimer(self)
+        self._usage_timer.timeout.connect(self._log_usage)
+        self._usage_timer.start(45_000)
+
+        self._upcoming: Dict[int, RTSPStreamWorker] = {}  # better/lower quality streams waiting for a picture
+        self._retiring: List[RTSPStreamWorker] = []       # stopped threads that are still finishing
+
+        # Replace a camera thread that hangs inside a driver or network call
+        self._abandoned_workers: List[RTSPStreamWorker] = []
+        self._watchdog_timer = QTimer(self)
+        self._watchdog_timer.timeout.connect(self._check_workers)
+        self._watchdog_timer.start(15_000)
+
         # Auto-connect on startup if enabled
-        if self.config.auto_connect_on_startup and (
+        # (never with a missing password, for example after copying config.json to another PC: repeated
+        # failed logins would lock the recorder account)
+        if (self.config.auto_connect_on_startup or self.config.tv_mode) and self.config.nvr_password and (
             self.config.nvr_host or any(ch.use_custom_host or ch.custom_rtsp_url for ch in self.config.channels)
         ):
             QTimer.singleShot(350, self.start_all_streams)
@@ -216,12 +255,108 @@ class MainWindow(QMainWindow):
                 "A copy of the damaged file was preserved in your AppData directory for safety.",
             ))
 
+    # --- TV mode and watchdog ---
+
+    GRID_FPS = 15  # drawing rate in multi-camera views; a maximized camera shows every frame
+    HUNG_AFTER_SECONDS = 90
+    MAX_ABANDONED_WORKERS = 6
+    TV_IDLE_RETURN_SECONDS = 120
+    TV_RESTART_AT = (4, 30)
+    TV_MEMORY_LIMIT_MB = 1800
+
+    def _check_workers(self):
+        self._abandoned_workers = [w for w in self._abandoned_workers if not w.isFinished()]
+        self._retiring = [w for w in self._retiring if not w.isFinished()]
+        for cid, worker in list(self.workers.items()):
+            if time.monotonic() - worker.last_loop_time < self.HUNG_AFTER_SECONDS:
+                continue
+            logging.error("CH%02d thread is not responding, replacing it", cid)
+            self.workers.pop(cid)
+            self._drop_upcoming(cid)
+            self._retire(worker)
+            self._retiring.remove(worker)
+            self._abandoned_workers.append(worker)  # destroying a running QThread aborts the process
+            ch_cfg = self._get_channel_config(cid)
+            if ch_cfg is not None and ch_cfg.enabled:
+                self._start_channel_worker(ch_cfg)
+        if self._tv_child and len(self._abandoned_workers) >= self.MAX_ABANDONED_WORKERS:
+            self._tv_restart("too many hung camera threads")
+
+    def start_tv_mode(self):
+        """Full screen, display kept on, hidden mouse, return to the grid, nightly restart."""
+        keep_display_on(True)
+        if not self.isFullScreen():
+            self.toggle_fullscreen()
+        self._tv_last_input = self._tv_started = time.monotonic()
+        self._tv_home_layout = self.current_layout_mode if self.current_layout_mode != 1 else 4
+        QApplication.instance().installEventFilter(self)
+        self._tv_timer = QTimer(self)
+        self._tv_timer.timeout.connect(self._tv_tick)
+        self._tv_timer.start(HEARTBEAT_SECONDS * 1000)
+        self._tv_tick()
+
+    def eventFilter(self, obj, event):
+        if event.type() in (
+            QEvent.Type.MouseMove, QEvent.Type.MouseButtonPress, QEvent.Type.Wheel,
+            QEvent.Type.KeyPress, QEvent.Type.ShortcutOverride,  # shortcuts such as Esc never arrive as KeyPress
+        ):
+            self._tv_last_input = time.monotonic()
+            if QApplication.overrideCursor() is not None:
+                QApplication.restoreOverrideCursor()
+        return super().eventFilter(obj, event)
+
+    def _tv_tick(self):
+        beat()
+        idle = time.monotonic() - self._tv_last_input
+        if QApplication.activeModalWidget() is not None or QApplication.activePopupWidget() is not None:
+            return
+        if idle >= 5 and self.isFullScreen() and QApplication.overrideCursor() is None:
+            QApplication.setOverrideCursor(Qt.CursorShape.BlankCursor)
+        if self.current_layout_mode != 1:
+            self._tv_home_layout = self.current_layout_mode
+        if idle >= self.TV_IDLE_RETURN_SECONDS:
+            if self.current_layout_mode == 1:
+                self.set_layout_mode(self._tv_home_layout)
+            if not self.isFullScreen():
+                self.toggle_fullscreen()
+        memory = process_memory_mb()
+        if self._tv_child and memory > self.TV_MEMORY_LIMIT_MB:
+            self._tv_restart(f"memory use reached {memory:.0f} MB")
+            return
+        now = datetime.now()
+        if (
+            self._tv_child
+            and (now.hour, now.minute) == self.TV_RESTART_AT
+            and time.monotonic() - self._tv_started > 3600
+        ):
+            self._tv_restart("nightly restart")
+
+    def _tv_restart(self, reason: str):
+        logging.info("TV mode: restarting (%s)", reason)
+        self.close()
+        QApplication.exit(RESTART_EXIT_CODE)
+
+    def _log_usage(self):
+        wall, cpu = time.monotonic(), time.process_time()
+        wall0, cpu0 = self._usage_mark
+        self._usage_mark = (wall, cpu)
+        self._usage_timer.setInterval(60_000 if self._usage_timer.interval() == 45_000 else 300_000)
+        if self.workers:
+            percent = 100 * (cpu - cpu0) / max(0.1, wall - wall0) / (os.cpu_count() or 1)
+            logging.info(
+                "Usage: CPU %.1f%% of the whole machine, RAM %.0f MB, %d streams",
+                percent, process_memory_mb(), len(self.workers),
+            )
+
     def _is_focus_layout(self, mode: Optional[int] = None) -> bool:
         m = self.current_layout_mode if mode is None else mode
         return m in (13, 6)
 
     def _visible_slot_count_for_mode(self, mode: Optional[int] = None) -> int:
         m = self.current_layout_mode if mode is None else mode
+        custom = self.config.get_custom_layout(m)
+        if custom is not None:
+            return len(custom.views)
         if m == 1:
             return 1
         elif m in (4, 13):
@@ -239,7 +374,12 @@ class MainWindow(QMainWindow):
         Return the slot-to-channel mapping list (length 16) for the current layout mode.
         - In Focus modes (1+3 or 1+5), returns `focus_slot_assignments` (so swapping in Focus never alters Grid order).
         - In Grid modes (2x2, 3x3, 4x4) or 1x1 Single mode, returns `slot_assignments` (or `focus_slot_assignments` if soloed from Focus).
+        - In custom layouts (or when soloed from one), returns that layout's own camera list.
         """
+        source_mode = self.previous_layout_mode if self.current_layout_mode == 1 else self.current_layout_mode
+        custom = self.config.get_custom_layout(source_mode)
+        if custom is not None:
+            return custom.cameras
         if self._is_focus_layout(self.current_layout_mode):
             return self.config.focus_slot_assignments
         elif self.current_layout_mode == 1 and self._is_focus_layout(self.previous_layout_mode):
@@ -296,6 +436,9 @@ class MainWindow(QMainWindow):
             if not any(dedup_focus) and enabled_ids:
                 dedup_focus = (enabled_ids + [0] * 16)[:16]
             self.config.focus_slot_assignments = dedup_focus
+
+        for custom in self.config.custom_layouts:
+            custom.cameras = [cid if cid in enabled_set else 0 for cid in custom.cameras]
 
     def _sync_available_layouts_ui(self):
         """
@@ -448,12 +591,22 @@ class MainWindow(QMainWindow):
         tb_layout.addWidget(lbl_layout)
 
         self.combo_layout = QComboBox()
+        self.combo_layout.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         self.combo_layout.setToolTip("Switch camera view layout (Single 1×1, Quad 2×2, or Focus 1+3)")
         self.combo_layout.addItem("Single (1×1)", 1)
         self.combo_layout.addItem("Quad (2×2)", 4)
         self.combo_layout.addItem("Focus (1+3)", 13)
         self.combo_layout.currentIndexChanged.connect(self._on_layout_combo_changed)
         tb_layout.addWidget(self.combo_layout)
+
+        # Custom Layouts Icon Button
+        self.btn_custom_layout = QPushButton()
+        self.btn_custom_layout.setIcon(create_layout_icon())
+        self.btn_custom_layout.setIconSize(QSize(18, 18))
+        self.btn_custom_layout.setFixedSize(36, 34)
+        self.btn_custom_layout.setToolTip("Custom Layouts (create, edit, delete)")
+        self.btn_custom_layout.clicked.connect(self._show_custom_layout_menu)
+        tb_layout.addWidget(self.btn_custom_layout)
 
         tb_layout.addSpacing(6)
 
@@ -557,6 +710,10 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("S"), self, activated=self._take_selected_snapshot)
 
     def _solo_slot_shortcut(self, slot_idx: int):
+        source_mode = self.previous_layout_mode if self.current_layout_mode == 1 else self.current_layout_mode
+        custom = self.config.get_custom_layout(source_mode)
+        if custom is not None and slot_idx >= len(custom.views):
+            return
         if slot_idx in self.tiles:
             self._on_tile_selected(slot_idx)
             self.set_layout_mode(1, target_slot=slot_idx)
@@ -570,6 +727,57 @@ class MainWindow(QMainWindow):
         mode = self.combo_layout.currentData()
         if mode is not None and int(mode) != self.current_layout_mode:
             self.set_layout_mode(int(mode))
+
+    def _show_custom_layout_menu(self):
+        menu = QMenu(self)
+        menu.addAction("New Layout...", self._create_custom_layout)
+        custom = self.config.get_custom_layout(self.current_layout_mode)
+        if custom is not None:
+            label = custom.name.replace("&", "&&")
+            menu.addAction(f'Edit "{label}"...', lambda: self._edit_custom_layout(custom))
+            menu.addAction(f'Delete "{label}"...', lambda: self._delete_custom_layout(custom))
+        menu.exec(self.btn_custom_layout.mapToGlobal(self.btn_custom_layout.rect().bottomLeft()))
+
+    def _create_custom_layout(self):
+        """Open the editor on a square grid just large enough for the enabled cameras."""
+        cam_ids = [cid for cid, _name, _enabled in self._get_available_cameras_list()]
+        size = max(2, min(MAX_GRID, math.ceil(math.sqrt(len(cam_ids)))))
+        next_id = max((cl.layout_id for cl in self.config.custom_layouts), default=0) + 1
+        self._edit_custom_layout(CustomLayout(
+            layout_id=next_id,
+            name=f"Custom {next_id}",
+            rows=size,
+            cols=size,
+            views=[[r, c, 1, 1] for r in range(size) for c in range(size)],
+            cameras=(cam_ids + [0] * 16)[:16],
+        ))
+
+    def _edit_custom_layout(self, layout: CustomLayout):
+        cameras = [(cid, name) for cid, name, _enabled in self._get_available_cameras_list()]
+        dlg = LayoutEditorDialog(layout, cameras, parent=self)
+        if not dlg.exec():
+            return
+        edited = dlg.result_layout
+        for i, existing in enumerate(self.config.custom_layouts):
+            if existing.layout_id == edited.layout_id:
+                self.config.custom_layouts[i] = edited
+                break
+        else:
+            self.config.custom_layouts.append(edited)
+        self.config.save()
+        self._sync_available_layouts_ui()
+        self.set_layout_mode(edited.code, target_slot=0)
+
+    def _delete_custom_layout(self, layout: CustomLayout):
+        answer = QMessageBox.question(self, "Delete Layout", f'Delete the custom layout "{layout.name}"?')
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.config.custom_layouts = [
+            cl for cl in self.config.custom_layouts if cl.layout_id != layout.layout_id
+        ]
+        self.config.save()
+        self._sync_available_layouts_ui()
+        self.set_layout_mode(self.current_layout_mode, target_slot=0)
 
     def _refresh_tiles_from_active_slot_list(self):
         """Update all 16 tile widgets to reflect the active layout's slot assignments and current worker state."""
@@ -585,12 +793,9 @@ class MainWindow(QMainWindow):
                 if cid in self.workers:
                     w = self.workers[cid]
                     tile.set_status("connected", f"LIVE ({w.stream_type.upper()})")
-                    bgr = w.get_latest_frame()
-                    if bgr is not None and len(bgr.shape) == 3 and bgr.shape[2] == 3:
-                        h, width, _ch = bgr.shape
-                        qimg = QImage(bgr.data, width, h, int(bgr.strides[0]), QImage.Format.Format_BGR888)
-                        qimg._frame_ref = bgr
-                        tile.set_frame(qimg)
+                    picture = w.get_display_image()
+                    if picture is not None:
+                        tile.set_frame(picture)
                 elif not self.is_streaming:
                     tile.clear_frame()
                     tile.set_status("disconnected", "Ready")
@@ -649,6 +854,7 @@ class MainWindow(QMainWindow):
           Updates `focus_slot_assignments` ONLY (preserving the user's Grid order in `slot_assignments`).
           If `channel_id > 0` was already present in another slot in Focus mode, swaps their positions
           so the same camera is never displayed twice and any displaced camera moves to the vacated view.
+        - In custom layouts: updates that layout's own camera list, with the same swap behavior.
         - In Grid mode (2x2, 3x3, 4x4) or 1x1 Single mode:
           Updates `slot_assignments`.
         """
@@ -658,7 +864,8 @@ class MainWindow(QMainWindow):
         active_list = self._active_slot_list()
         previous_cid_in_target = active_list[slot_index]
 
-        if self._is_focus_layout(self.current_layout_mode):
+        is_custom = any(active_list is cl.cameras for cl in self.config.custom_layouts)
+        if is_custom or self._is_focus_layout(self.current_layout_mode):
             if channel_id > 0:
                 other_slot = None
                 for idx, existing_cid in enumerate(active_list):
@@ -736,6 +943,9 @@ class MainWindow(QMainWindow):
         elif mode != 1 and self.selected_slot >= visible_count:
             self.selected_slot = 0
 
+        # Remember where Single view was entered from (also via the dropdown or number keys)
+        if mode == 1 and self.current_layout_mode != 1:
+            self.previous_layout_mode = self.current_layout_mode
         self.current_layout_mode = mode
 
         # Sync the combined Layout dropdown
@@ -760,11 +970,26 @@ class MainWindow(QMainWindow):
         for tile in self.tiles.values():
             tile.hide()
 
-        for r in range(4):
+        for r in range(MAX_GRID):
             self.grid_layout.setRowStretch(r, 0)
             self.grid_layout.setColumnStretch(r, 0)
 
-        if mode == 1:
+        # Custom layouts may use small views, so relax the minimum tile size there
+        custom = self.config.get_custom_layout(mode)
+        for tile in self.tiles.values():
+            tile.setMinimumSize(*((40, 24) if custom is not None else (220, 140)))
+
+        if custom is not None:
+            for s_idx, (r, c, row_span, col_span) in enumerate(custom.views):
+                tile = self.tiles[s_idx]
+                tile.show()
+                self.grid_layout.addWidget(tile, r, c, row_span, col_span)
+            for r in range(custom.rows):
+                self.grid_layout.setRowStretch(r, 1)
+            for c in range(custom.cols):
+                self.grid_layout.setColumnStretch(c, 1)
+
+        elif mode == 1:
             tile = self.tiles.get(focus_slot, self.tiles[0])
             tile.show()
             self.grid_layout.addWidget(tile, 0, 0, 1, 1)
@@ -866,15 +1091,18 @@ class MainWindow(QMainWindow):
         elif self._is_focus_layout(self.current_layout_mode):
             large_cid = self.config.focus_slot_assignments[0]
             return "main" if ch_cfg.channel_id == large_cid else "sub"
+        custom = self.config.get_custom_layout(self.current_layout_mode)
+        if custom is not None:
+            large_cids = {custom.cameras[i] for i in custom.large_view_indexes()}
+            return "main" if ch_cfg.channel_id in large_cids else "sub"
         else:
             return "sub"
 
     def _adjust_streams_for_layout(self):
         """
-        Ensure streams match user preferences without interrupting active video playback.
-        If a stream is already connected and delivering frames, do not drop the RTSP connection
-        during layout changes so video continues seamlessly without black screens (identical to iVMS-4200).
-        Quality adjustments apply when streams start, on manual tile override, or via Settings.
+        Match each stream's quality to the layout: main stream for large or maximized views, sub-stream for
+        the rest. The old stream keeps playing until the new one has a picture, so switching never shows a
+        black or frozen view.
         """
         if not self.is_streaming:
             return
@@ -885,11 +1113,13 @@ class MainWindow(QMainWindow):
                 continue
 
             worker = self.workers[cid]
-            # If the worker is already active and streaming, do not tear down the connection on layout change
-            if worker.isRunning() and worker.get_latest_frame() is not None:
+            desired_stream = self._determine_stream_type(ch_cfg)
+            # Same quality as now: keep the running connection. Otherwise the current stream stays live
+            # until the new one delivers its first picture
+            if worker.isRunning() and worker.has_frame() and worker.stream_type == desired_stream:
+                self._drop_upcoming(cid)
                 continue
 
-            desired_stream = self._determine_stream_type(ch_cfg)
             url = ch_cfg.build_rtsp_url(
                 nvr_host=self.config.nvr_host,
                 nvr_rtsp_port=self.config.nvr_rtsp_port,
@@ -898,17 +1128,73 @@ class MainWindow(QMainWindow):
                 stream_type=desired_stream,
                 url_style=self.config.url_style,
             )
-            if worker.stream_type != desired_stream or worker.rtsp_url != url:
+            if worker.isRunning() and worker.has_frame():
+                self._start_upcoming(ch_cfg, desired_stream, url)
+            elif worker.stream_type != desired_stream or worker.rtsp_url != url:
                 worker.update_stream_config(
                     rtsp_url=url,
                     stream_type=desired_stream,
                     transport=self.config.rtsp_transport,
                 )
 
+    def _retire(self, worker: RTSPStreamWorker):
+        """Stop a worker without waiting for it."""
+        for signal in (worker.frame_ready, worker.status_changed, worker.stats_updated):
+            try:
+                signal.disconnect()
+            except TypeError:
+                pass
+        worker.request_stop()
+        self._retiring = [w for w in self._retiring if not w.isFinished()] + [worker]
+
+    def _drop_upcoming(self, channel_id: int):
+        worker = self._upcoming.pop(channel_id, None)
+        if worker is not None:
+            self._retire(worker)
+
+    def _start_upcoming(self, ch_cfg: CameraChannelConfig, stream_type: str, url: str):
+        """Open a second connection with another quality; it takes over when its first picture arrives."""
+        cid = ch_cfg.channel_id
+        pending = self._upcoming.get(cid)
+        if pending is not None and pending.stream_type == stream_type and pending.rtsp_url == url:
+            return
+        self._drop_upcoming(cid)
+        worker = RTSPStreamWorker(
+            channel_id=cid,
+            rtsp_url=url,
+            stream_type=stream_type,
+            transport=self.config.rtsp_transport,
+            reconnect_interval=self.config.reconnect_interval_sec,
+            camera_name=ch_cfg.name,
+        )
+        worker.frame_ready.connect(self._on_upcoming_frame)
+        self._upcoming[cid] = worker
+        self._sync_worker_target_sizes()
+        worker.start()
+
+    def _on_upcoming_frame(self, channel_id: int, qimg: QImage):
+        worker = self._upcoming.get(channel_id)
+        if worker is None or not worker.has_frame():
+            return
+        del self._upcoming[channel_id]
+        old = self.workers.get(channel_id)
+        if old is not None:
+            self._retire(old)
+        worker.frame_ready.disconnect(self._on_upcoming_frame)
+        self.workers[channel_id] = worker
+        self._connect_worker(worker)
+        self._on_worker_status(channel_id, "connected", f"LIVE ({worker.stream_type.upper()})")
+        self._on_worker_frame(channel_id, qimg)
+
+    def _connect_worker(self, worker: RTSPStreamWorker):
+        worker.frame_ready.connect(self._on_worker_frame)
+        worker.status_changed.connect(self._on_worker_status)
+        worker.stats_updated.connect(self._on_worker_stats)
+
     def _on_tile_stream_type_requested(self, channel_id: int, stream_type: str):
         self.manual_stream_override[channel_id] = stream_type
         if self.is_streaming:
-            self.reconnect_channel(channel_id)
+            self._adjust_streams_for_layout()
         else:
             self.status_bar.showMessage(f"Channel {channel_id} set to {stream_type.upper()} stream.")
 
@@ -926,6 +1212,8 @@ class MainWindow(QMainWindow):
         without dropping RTSP connections or reloading feeds (identical to iVMS-4200).
         """
         configured_cids = set(self.config.slot_assignments) | set(self.config.focus_slot_assignments)
+        for custom in self.config.custom_layouts:
+            configured_cids |= set(custom.cameras)
         enabled_cids = {ch.channel_id for ch in self.config.channels if ch.enabled}
         assigned_enabled = {cid for cid in configured_cids if cid in enabled_cids and cid > 0}
         return assigned_enabled if assigned_enabled else enabled_cids
@@ -954,15 +1242,16 @@ class MainWindow(QMainWindow):
         vis_count = self._visible_slot_count_for_mode(self.current_layout_mode)
         visible_slots = [self.selected_slot] if self.current_layout_mode == 1 else list(range(vis_count))
 
-        for cid, worker in self.workers.items():
+        for cid, worker in list(self.workers.items()) + list(self._upcoming.items()):
             max_w = 0
             max_h = 0
             any_zoomed = False
             for s_idx in visible_slots:
                 t = self.tiles.get(s_idx)
                 if t is not None and t.channel_id == cid:
-                    max_w = max(max_w, t.width())
-                    max_h = max(max_h, t.height())
+                    ratio = t.devicePixelRatioF()  # Windows display scaling: draw at real screen resolution
+                    max_w = max(max_w, round(t.width() * ratio))
+                    max_h = max(max_h, round(t.height() * ratio))
                     if t.get_zoom_norm_rect() is not None:
                         any_zoomed = True
             worker.set_target_render_params(
@@ -970,6 +1259,7 @@ class MainWindow(QMainWindow):
                 height=max_h,
                 maintain_aspect=self.config.maintain_aspect_ratio,
                 is_zoomed=any_zoomed,
+                max_fps=0 if self.current_layout_mode == 1 else self.GRID_FPS,
             )
 
     def _sync_workers_with_slots(self):
@@ -1019,9 +1309,7 @@ class MainWindow(QMainWindow):
             camera_name=ch_cfg.name,
             parent=None,
         )
-        worker.frame_ready.connect(self._on_worker_frame)
-        worker.status_changed.connect(self._on_worker_status)
-        worker.stats_updated.connect(self._on_worker_stats)
+        self._connect_worker(worker)
         self.workers[cid] = worker
         self._sync_worker_target_sizes()
         worker.start()
@@ -1042,6 +1330,7 @@ class MainWindow(QMainWindow):
                 worker.set_paused(is_min)
 
     def stop_channel(self, channel_id: int):
+        self._drop_upcoming(channel_id)
         worker = self.workers.pop(channel_id, None)
         if worker is not None:
             try:
@@ -1213,6 +1502,9 @@ class MainWindow(QMainWindow):
             logging.error("Failed to save configuration during window close: %s", save_err)
 
         # Stop and cleanly wait for all background stream worker threads concurrently
+        self.hide()
+        for cid in list(self._upcoming):
+            self._drop_upcoming(cid)
         active_workers = list(self.workers.values())
         self.workers.clear()
         for w in active_workers:
@@ -1224,10 +1516,15 @@ class MainWindow(QMainWindow):
                 pass
             w.request_stop()
 
+        # A thread blocked in a slow connection cannot be interrupted, and destroying a running QThread
+        # aborts the process. Keep those referenced; main() exits without running destructors.
+        self._unfinished_workers = []
+        deadline = time.monotonic() + 1.5
         for w in active_workers:
-            if w.isRunning():
-                w.wait(250)
-            w.deleteLater()
+            if w.wait(max(0, int((deadline - time.monotonic()) * 1000))):
+                w.deleteLater()
+            else:
+                self._unfinished_workers.append(w)
 
         self.is_streaming = False
         super().closeEvent(event)
